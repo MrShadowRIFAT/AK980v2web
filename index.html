@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>WebAK980v2 · AJAZZ AK980 V2 Configurator</title>
+    <link rel="stylesheet" href="/src/style.css" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">WebAK980v2</span>
+        <span class="divider"></span>
+        <span class="brand-sub">Browser Driver · AJAZZ AK980 V2</span>
+      </div>
+
+      <div class="topbar-right">
+        <span id="statusBadge" class="status-badge" role="status" data-state="demo">Preview Mode</span>
+        <button id="lockBtn" class="ghost small" type="button" hidden title="Unlock writing to send changes to keyboard">
+          Writes Locked
+        </button>
+        <button id="connectBtn" class="primary" type="button">Connect</button>
+        <span class="divider"></span>
+        <label class="inline-field" for="profileSelect">
+          <span class="muted">Profile</span>
+          <select id="profileSelect" aria-label="Profile"></select>
+        </label>
+        <label class="inline-field" for="themeSelect">
+          <span class="muted">Theme</span>
+          <select id="themeSelect" aria-label="Keycap colorway">
+            <option value="studio">Studio</option>
+            <option value="black">Obsidian</option>
+            <option value="cream">Cream</option>
+            <option value="summer">Glacier</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <nav class="subnav" aria-label="Configuration">
+      <div class="nav-tabs" role="tablist">
+        <button class="tab on" role="tab" aria-selected="true" data-tab="lighting">Lighting</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="keys">Keymap</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="paint">Per-Key RGB</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="live">Live</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="macros">Macros</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="screen">TFT Screen</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="performance">Performance</button>
+      </div>
+
+      <div class="nav-actions">
+        <div class="history-btns" role="group" aria-label="Edit history">
+          <button id="undoBtn" class="ghost small" type="button" title="Undo (Ctrl+Z)" disabled>Undo</button>
+          <button id="redoBtn" class="ghost small" type="button" title="Redo (Ctrl+Y)" disabled>Redo</button>
+        </div>
+        <button id="applyBtn" class="accent" type="button">
+          <span id="applyLabel">Apply to Keyboard</span>
+          <span id="diffBadge" class="diff-badge" hidden>0</span>
+        </button>
+      </div>
+    </nav>
+
+    <main class="workspace">
+      <section class="stage-section" aria-label="Keyboard live preview">
+        <div class="stage-head">
+          <div class="stage-title">
+            <h1>AJAZZ AK980 V2</h1>
+            <span class="live-pill">97-Key + TFT Screen</span>
+          </div>
+          <div class="stage-controls">
+            <span id="transportInfo" class="muted mono">USB-C / FW 769 / 2.4G</span>
+            <button id="pauseBtn" class="ghost small" type="button">Pause Preview</button>
+          </div>
+        </div>
+
+        <div id="alertBanner" class="banner" role="alert" hidden>
+          <span id="alertText"></span>
+          <button id="alertDismiss" class="ghost small" type="button">Dismiss</button>
+        </div>
+
+        <div class="board-wrap">
+          <div id="keyboard" class="board" role="group" aria-label="Interactive AK980 V2 keyboard"></div>
+        </div>
+      </section>
+
+      <section class="panel" aria-live="polite">
+        <div id="tab-lighting" class="tab-panel"></div>
+        <div id="tab-keys" class="tab-panel" hidden></div>
+        <div id="tab-paint" class="tab-panel" hidden></div>
+        <div id="tab-live" class="tab-panel" hidden></div>
+        <div id="tab-macros" class="tab-panel" hidden></div>
+        <div id="tab-screen" class="tab-panel" hidden></div>
+        <div id="tab-performance" class="tab-panel" hidden></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>WebAK980v2 · 100% client-side WebHID · GPL-3.0</span>
+      <span>No firmware flashing · No factory reset commands · Backups stay in your browser</span>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

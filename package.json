@@ -1,0 +1,22 @@
+{
+  "name": "webak980v2",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser-based WebHID configurator for the AJAZZ AK980 V2 / AK980 V2 PRO keyboard",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173 --strictPort",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "build": "tsc --noEmit && vite build --base=./",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/w3c-web-hid": "^1.0.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
