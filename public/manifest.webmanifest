@@ -1,0 +1,17 @@
+{
+  "name": "WebAK980v2 · AJAZZ AK980 V2 Configurator",
+  "short_name": "WebAK980v2",
+  "description": "Browser-based WebHID configurator for the AJAZZ AK980 V2 mechanical keyboard.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0a1011",
+  "theme_color": "#141c1e",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

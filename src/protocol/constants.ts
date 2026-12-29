@@ -361,7 +361,15 @@ export function describeKeyEntry(entry: readonly number[], macros?: readonly { n
   if (t === 0x05 && b1 === 0x03) return 'Disabled'
   if (t === 0x06) {
     const m = macros?.[b1]
-    return m ? `Macro: ${m.name}` : `Macro #${b1 + 1}`
+    const name = m ? `Macro: ${m.name}` : `Macro #${b1 + 1}`
+    if (b2 === 1) return `${name} (×${b3 || 1})`
+    if (b2 === 2) return `${name} (Toggle)`
+    if (b2 === 3) return `${name} (Hold)`
+    return name
+  }
+  if (t === 0x07) {
+    const seq = [b1, b2, b3].filter(Boolean).map(u => HID_TO_LABEL[u] ?? `0x${u.toString(16).toUpperCase()}`)
+    return seq.length ? `Seq: ${seq.join(' → ')}` : 'Sequence'
   }
   if (t === 0x02) {
     const mods: string[] = []

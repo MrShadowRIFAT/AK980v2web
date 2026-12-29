@@ -25,7 +25,13 @@ function scale(rgb: RGB, k: number): RGB {
   return [Math.round(rgb[0] * f), Math.round(rgb[1] * f), Math.round(rgb[2] * f)]
 }
 
-export type LiveMode = 'off' | 'rainbow' | 'aurora' | 'fire' | 'ocean' | 'matrix' | 'pulse'
+export type LiveMode = 'off' | 'rainbow' | 'aurora' | 'fire' | 'ocean' | 'matrix' | 'pulse' | 'audio'
+
+export type AudioSample = {
+  bars: readonly number[]
+  bass: number
+  energy: number
+}
 
 export function computeFrame(
   lighting: LightingState,
@@ -33,6 +39,7 @@ export function computeFrame(
   tSec: number,
   liveMode: LiveMode = 'off',
   activePresses?: ReadonlyMap<number, number>,
+  audio?: AudioSample,
 ): Record<number, RGB> {
   const out: Record<number, RGB> = {}
   const br = lighting.brightness / 5
@@ -47,7 +54,16 @@ export function computeFrame(
 
     if (liveMode !== 'off') {
       if (liveMode === 'rainbow') rgb = hslToRgb(nx * 360 - t * 110, 0.95, 0.55)
-      else if (liveMode === 'aurora') {
+      else if (liveMode === 'audio') {
+        const colIdx = Math.min(18, Math.max(0, Math.floor(nx * 19)))
+        const bar = (audio?.bars[colIdx] ?? 2) / 6
+        const rowThresh = 1 - ny
+        if (bar >= rowThresh - 0.08) {
+          rgb = hslToRgb(140 - bar * 130 + (audio?.bass ?? 0) * 20, 0.95, 0.52)
+        } else {
+          rgb = [8, 12, 18]
+        }
+      } else if (liveMode === 'aurora') {
         const w = Math.sin(nx * 6 + t * 1.4) * Math.cos(ny * 4 - t * 0.9)
         rgb = hslToRgb(145 + w * 65 + Math.sin(t * 0.4) * 30, 0.85, 0.42 + w * 0.18)
       } else if (liveMode === 'fire') {

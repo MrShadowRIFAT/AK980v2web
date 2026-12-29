@@ -25,15 +25,30 @@ import {
   hexToRgb,
   macroByteUsage,
   rgbToHex,
-  rgbaToRgb565LE,
   type Macro,
+  type MacroEvent,
   type ProfileState,
   type RGB,
 } from './protocol/codecs.ts'
 import { AK980Client, type LogEntry } from './hardware/webhid.ts'
 import { computeFrame, type LiveMode } from './hardware/lighting-engine.ts'
+import { MusicAnalyzer, type AudioSourceKind } from './ui/audio.ts'
+import { SwitchAudio, type SwitchProfile } from './ui/switch-audio.ts'
+import { diffProfiles } from './ui/profile-diff.ts'
+import {
+  decodeImageFileToFrames,
+  estimateUploadSeconds,
+  renderCardTemplate,
+} from './ui/screen-studio.ts'
 import { clear, el } from './ui/el.ts'
-import { addBackup, defaultProfile, loadBackups, loadProfiles, saveProfiles } from './ui/storage.ts'
+import {
+  addBackup,
+  defaultProfile,
+  deleteBackup,
+  loadBackups,
+  loadProfiles,
+  saveProfiles,
+} from './ui/storage.ts'
 
 const SWATCHES = [
   '#ffb85a', '#ff5a5f', '#ff8c42', '#ffd166',
@@ -46,42 +61,59 @@ type TabId = 'lighting' | 'keys' | 'paint' | 'live' | 'macros' | 'screen' | 'per
 const profiles = loadProfiles()
 let activeProfileName = Object.keys(profiles)[0] || 'Default'
 let draft: ProfileState = structuredClone(profiles[activeProfileName])
-let baselineJson = JSON.stringify(draft)
+let baselineProfile: ProfileState = structuredClone(draft)
 const undoStack: ProfileState[] = []
 const redoStack: ProfileState[] = []
 
 let activeTab: TabId = 'lighting'
 let activeLayer: 'top' | 'fn' = 'top'
 let selectedKeyIndex = 38 // Q
-let actionCategory: ActionOption['category'] | 'Macros' = 'Keys'
+let showRemappedLegends = false
+let actionCategory: ActionOption['category'] | 'Macros' | 'Sequence' = 'Keys'
 let actionSearch = ''
+let modMask = 0
+let macroMode = 0 // 0=once, 1=repeat N, 2=toggle, 3=hold
+let macroRepeatCount = 2
+let seqInputs: [number, number, number] = [0x04, 0x05, 0x06] // A B C
+
 let paintTool: 'paint' | 'erase' | 'eyedrop' = 'paint'
 let brushHex = '#5be8ae'
 let isPainting = false
 let typePaint = false
 let paused = false
 let liveMode: LiveMode = 'off'
+let audioSource: AudioSourceKind = 'demo'
 let streamingLive = false
 let liveTimer: number | null = null
 let musicTimer: number | null = null
 let musicScheme = 1
 let musicBg = 0
-let musicAmp = 100
+let musicGain = 1.0
 let knobAngle = 0
 let knobMode: 'Volume' | 'Brightness' = 'Volume'
+
 let activeMacroId: string | null = null
 let recordingMacro = false
 let testedKeys = new Set<number>()
 const activePresses = new Map<number, number>()
 const logs: LogEntry[] = []
 
-// Screen canvas state (240x135)
+const musicAnalyzer = new MusicAnalyzer()
+const switchAudio = new SwitchAudio()
+
+// Screen studio state (240x135)
 const screenCanvas = el('canvas', { width: SCREEN_WIDTH, height: SCREEN_HEIGHT, class: 'screen-preview' }) as HTMLCanvasElement
 const tftLiveCanvas = el('canvas', { width: SCREEN_WIDTH, height: SCREEN_HEIGHT }) as HTMLCanvasElement
 let screenHasCustomImage = false
-let screenDelayMs = 120
+let screenTemplate: 'clock' | 'cyber' | 'minimal' | 'banner' = 'clock'
+let screenTitle = 'AK980 V2'
+let screenSub = ''
+let screenDelayMs = 100
 let screenUploadPct = 0
+let screenUploadStatus = ''
 let screenFrames: Uint8Array[] = []
+let screenPreviews: string[] = []
+let screenAbort: AbortController | null = null
 
 // DOM handles
 const statusBadge = document.getElementById('statusBadge')!
@@ -89,8 +121,11 @@ const lockBtn = document.getElementById('lockBtn') as HTMLButtonElement
 const connectBtn = document.getElementById('connectBtn') as HTMLButtonElement
 const profileSelect = document.getElementById('profileSelect') as HTMLSelectElement
 const themeSelect = document.getElementById('themeSelect') as HTMLSelectElement
+const switchSoundSelect = document.getElementById('switchSoundSelect') as HTMLSelectElement
+const legendToggleBtn = document.getElementById('legendToggleBtn') as HTMLButtonElement
 const undoBtn = document.getElementById('undoBtn') as HTMLButtonElement
 const redoBtn = document.getElementById('redoBtn') as HTMLButtonElement
+const reviewBtn = document.getElementById('reviewBtn') as HTMLButtonElement
 const applyBtn = document.getElementById('applyBtn') as HTMLButtonElement
 const applyLabel = document.getElementById('applyLabel')!
 const diffBadge = document.getElementById('diffBadge')!
@@ -100,6 +135,25 @@ const alertBanner = document.getElementById('alertBanner')!
 const alertText = document.getElementById('alertText')!
 const alertDismiss = document.getElementById('alertDismiss') as HTMLButtonElement
 const keyboardHost = document.getElementById('keyboard')!
+const reviewDialog = document.getElementById('reviewDialog') as HTMLDialogElement
+const reviewBody = document.getElementById('reviewBody')!
+const reviewCloseBtn = document.getElementById('reviewCloseBtn') as HTMLButtonElement
+const reviewCancelBtn = document.getElementById('reviewCancelBtn') as HTMLButtonElement
+const reviewConfirmBtn = document.getElementById('reviewConfirmBtn') as HTMLButtonElement
+
+// Light-dismiss fallback for browsers without <dialog closedby> support
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  reviewDialog.addEventListener('click', (event: MouseEvent) => {
+    if (event.target !== reviewDialog) return
+    const rect = reviewDialog.getBoundingClientRect()
+    const inside =
+      rect.top <= event.clientY &&
+      event.clientY <= rect.top + rect.height &&
+      rect.left <= event.clientX &&
+      event.clientX <= rect.left + rect.width
+    if (!inside) reviewDialog.close()
+  })
+}
 
 const keyButtons = new Map<number, HTMLButtonElement>()
 let tftClockEl: HTMLElement | null = null
@@ -107,7 +161,7 @@ let knobEl: HTMLButtonElement | null = null
 
 const client = new AK980Client(entry => {
   logs.unshift(entry)
-  if (logs.length > 80) logs.pop()
+  if (logs.length > 100) logs.pop()
   if (activeTab === 'performance') renderPerformance()
 })
 
@@ -143,20 +197,8 @@ function mutate(fn: (d: ProfileState) => void, skipUndo = false) {
   updateKeyCaps()
 }
 
-function countChanges(): number {
-  const base = JSON.parse(baselineJson) as ProfileState
-  let n = 0
-  if (JSON.stringify(base.lighting) !== JSON.stringify(draft.lighting)) n++
-  if (JSON.stringify(base.perKey) !== JSON.stringify(draft.perKey)) n++
-  if (JSON.stringify(base.keymapTop) !== JSON.stringify(draft.keymapTop)) n++
-  if (JSON.stringify(base.keymapFn) !== JSON.stringify(draft.keymapFn)) n++
-  if (JSON.stringify(base.macros) !== JSON.stringify(draft.macros)) n++
-  if (JSON.stringify(base.system) !== JSON.stringify(draft.system)) n++
-  return n
-}
-
 function updateDiffBadge() {
-  const n = countChanges()
+  const n = diffProfiles(baselineProfile, draft).length
   diffBadge.hidden = n === 0
   diffBadge.textContent = String(n)
   applyLabel.textContent = client.connected ? (n > 0 ? 'Apply Changes' : 'Up to date') : 'Apply to Keyboard'
@@ -228,6 +270,7 @@ function buildKeyboard() {
         if (activeTab === 'paint' && isPainting) applyPaint(key)
       },
       onClick: () => {
+        switchAudio.play(key.keyIndex === 94)
         selectedKeyIndex = key.keyIndex
         updateKeyCaps()
         if (activeTab === 'keys') renderKeys()
@@ -275,15 +318,16 @@ function buildKeyboard() {
   }) as HTMLButtonElement
   plate.appendChild(knobEl)
 
-  // Status LEDs (Caps / Num / Win)
-  const leds = el(
-    'div',
-    { class: 'ind-leds', 'aria-hidden': 'true' },
-    el('span', {}, el('i', { class: 'on' }), 'NUM'),
-    el('span', {}, el('i', {}), 'CAP'),
-    el('span', {}, el('i', { class: 'on' }), 'WIN'),
+  // Status LEDs (Num / Caps / Win)
+  plate.appendChild(
+    el(
+      'div',
+      { class: 'ind-leds', 'aria-hidden': 'true' },
+      el('span', {}, el('i', { class: 'on' }), 'NUM'),
+      el('span', {}, el('i', {}), 'CAP'),
+      el('span', {}, el('i', { class: 'on' }), 'WIN'),
+    ),
   )
-  plate.appendChild(leds)
 
   keyboardHost.appendChild(plate)
   updateKeyCaps()
@@ -294,9 +338,18 @@ function updateKeyCaps() {
   for (const key of AK980_KEYS) {
     const btn = keyButtons.get(key.keyIndex)
     if (!btn) continue
+    const override = layerMap[key.keyIndex]
     btn.classList.toggle('selected', activeTab === 'keys' && selectedKeyIndex === key.keyIndex)
-    btn.classList.toggle('remapped', Boolean(layerMap[key.keyIndex]))
+    btn.classList.toggle('remapped', Boolean(override))
     btn.classList.toggle('tested', activeTab === 'performance' && testedKeys.has(key.keyIndex))
+    const lblEl = btn.querySelector('.lbl')
+    if (lblEl) {
+      if (showRemappedLegends && override) {
+        lblEl.textContent = describeKeyEntry(override, draft.macros).slice(0, 7)
+      } else {
+        lblEl.textContent = key.label
+      }
+    }
   }
 }
 
@@ -317,35 +370,12 @@ function applyPaint(key: AK980Key) {
 
 // --- TFT Canvas Rendering ---
 
-function drawDefaultTftCanvas(noteText = 'AK980 V2') {
+function drawTemplateToScreen() {
   const ctx = screenCanvas.getContext('2d')!
-  const g = ctx.createLinearGradient(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
-  g.addColorStop(0, '#0a171c')
-  g.addColorStop(1, '#16323a')
-  ctx.fillStyle = g
-  ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
-
-  ctx.strokeStyle = '#5be8ae55'
-  ctx.lineWidth = 2
-  ctx.strokeRect(8, 8, SCREEN_WIDTH - 16, SCREEN_HEIGHT - 16)
-
-  const now = new Date()
-  ctx.fillStyle = '#ffb85a'
-  ctx.font = 'bold 38px monospace'
-  ctx.textAlign = 'center'
-  ctx.fillText(now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }), SCREEN_WIDTH / 2, 66)
-
-  ctx.fillStyle = '#cce0de'
-  ctx.font = '14px sans-serif'
-  ctx.fillText(now.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }), SCREEN_WIDTH / 2, 92)
-
-  ctx.fillStyle = '#5be8ae'
-  ctx.font = 'bold 12px monospace'
-  ctx.fillText(noteText, SCREEN_WIDTH / 2, 116)
-
-  const lctx = tftLiveCanvas.getContext('2d')!
-  lctx.drawImage(screenCanvas, 0, 0)
-  screenFrames = [rgbaToRgb565LE(ctx.getImageData(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).data)]
+  const frame = renderCardTemplate(ctx, screenTemplate, screenTitle, screenSub)
+  tftLiveCanvas.getContext('2d')!.drawImage(screenCanvas, 0, 0)
+  screenFrames = [frame]
+  screenPreviews = [screenCanvas.toDataURL('image/png')]
 }
 
 function syncTftClockOverlay() {
@@ -363,6 +393,64 @@ function syncTftClockOverlay() {
   tftClockEl.appendChild(
     el('small', {}, `${now.toLocaleDateString([], { month: 'short', day: 'numeric' })} · ${client.info?.label.split(' ')[0] ?? 'PREVIEW'}`),
   )
+}
+
+// --- Review Changes Modal ---
+
+function openReviewModal() {
+  const lines = diffProfiles(baselineProfile, draft)
+  clear(reviewBody)
+  if (!lines.length) {
+    reviewBody.appendChild(el('p', { class: 'muted' }, 'No unsaved changes compared to your last applied baseline.'))
+  } else {
+    const table = el('table', { class: 'diff-table' })
+    table.appendChild(
+      el('thead', {}, el('tr', {}, el('th', {}, 'Section'), el('th', {}, 'Item'), el('th', {}, 'Before'), el('th', {}, 'After'))),
+    )
+    const tbody = el('tbody')
+    for (const line of lines) {
+      tbody.appendChild(
+        el(
+          'tr',
+          {},
+          el('td', { class: 'muted' }, line.section),
+          el('td', {}, el('strong', {}, line.label)),
+          el('td', { class: 'mono muted' }, line.before),
+          el('td', { class: 'mono log-ok' }, line.after),
+        ),
+      )
+    }
+    table.appendChild(tbody)
+    reviewBody.appendChild(table)
+  }
+  reviewDialog.showModal()
+}
+
+async function performApply() {
+  if (!client.connected) {
+    showAlert('Preview mode: Connect your AJAZZ AK980 V2 first (desktop Chrome, Edge, or Brave).')
+    return
+  }
+  if (!client.isWriteUnlocked) {
+    showAlert('Writes are locked for safety. Click "Unlock Writes" in the header first.')
+    return
+  }
+  try {
+    addBackup(baselineProfile, `Pre-apply backup (${client.info?.label ?? 'unknown'})`)
+    applyBtn.disabled = true
+    await client.applyProfile(draft, step => { applyLabel.textContent = step })
+    if (client.info?.transport === 'wiredV2') {
+      await client.readLighting().catch(() => null)
+    }
+    baselineProfile = structuredClone(draft)
+    updateDiffBadge()
+    showAlert('Applied settings to your AJAZZ AK980 V2!')
+  } catch (err) {
+    showAlert(err instanceof Error ? err.message : String(err))
+  } finally {
+    applyBtn.disabled = false
+    updateDiffBadge()
+  }
 }
 
 // --- Tab Renderers ---
@@ -510,7 +598,9 @@ function renderKeys() {
   const layerMap = activeLayer === 'top' ? draft.keymapTop : draft.keymapFn
   const currentEntry = layerMap[key.keyIndex] ?? defaultKeyEntry(key)
 
-  const cats: (ActionOption['category'] | 'Macros')[] = ['Keys', 'Modifiers', 'Media', 'Mouse', 'Shortcuts', 'System', 'Macros']
+  const cats: (ActionOption['category'] | 'Macros' | 'Sequence')[] = [
+    'Keys', 'Modifiers', 'Media', 'Mouse', 'Shortcuts', 'System', 'Macros', 'Sequence',
+  ]
   const catBar = el('div', { class: 'row', style: 'margin:10px 0;' })
   for (const c of cats) {
     catBar.appendChild(
@@ -522,13 +612,55 @@ function renderKeys() {
     )
   }
 
-  const actionGrid = el('div', { class: 'action-grid' })
+  // Modifier combo bar for Keys category
+  const modBar = el('div', { class: 'row', style: 'margin-bottom:8px;' })
+  if (actionCategory === 'Keys') {
+    const mods: [number, string][] = [[0x01, 'Ctrl'], [0x02, 'Shift'], [0x04, 'Alt'], [0x08, 'Win']]
+    modBar.appendChild(el('span', { class: 'muted' }, 'Hold with key:'))
+    for (const [bit, label] of mods) {
+      const cb = el('input', {
+        type: 'checkbox',
+        checked: Boolean(modMask & bit),
+        onChange: () => {
+          modMask ^= bit
+          renderKeys()
+        },
+      })
+      modBar.appendChild(el('label', { class: 'mod-chip' }, cb, label))
+    }
+  }
+
+  const actionArea = el('div', {})
   if (actionCategory === 'Macros') {
+    const modeRow = el(
+      'div',
+      { class: 'row', style: 'margin-bottom:10px;' },
+      el('select', {
+        onChange: (e: Event) => { macroMode = Number((e.target as HTMLSelectElement).value); renderKeys() },
+      },
+      el('option', { value: 0, selected: macroMode === 0 }, 'Play Once'),
+      el('option', { value: 1, selected: macroMode === 1 }, 'Repeat N times'),
+      el('option', { value: 2, selected: macroMode === 2 }, 'Toggle loop'),
+      el('option', { value: 3, selected: macroMode === 3 }, 'Hold to play'),
+      ),
+      macroMode === 1
+        ? el('input', {
+            type: 'number',
+            min: 1,
+            max: 255,
+            value: macroRepeatCount,
+            class: 'delay-input',
+            onChange: (e: Event) => { macroRepeatCount = Math.max(1, Math.min(255, Number((e.target as HTMLInputElement).value))) },
+          })
+        : null,
+    )
+    actionArea.appendChild(modeRow)
+    const grid = el('div', { class: 'action-grid' })
     if (!draft.macros.length) {
-      actionGrid.appendChild(el('p', { class: 'muted' }, 'Create a macro in the Macros tab first.'))
+      grid.appendChild(el('p', { class: 'muted' }, 'Create a macro in the Macros tab first.'))
     } else {
       draft.macros.forEach((m, idx) => {
-        actionGrid.appendChild(
+        grid.appendChild(
           el('button', {
             type: 'button',
             class: 'small',
@@ -536,7 +668,7 @@ function renderKeys() {
             onClick: () => {
               mutate(d => {
                 const target = activeLayer === 'top' ? d.keymapTop : d.keymapFn
-                target[key.keyIndex] = [0x06, idx, 0x00, 0x00]
+                target[key.keyIndex] = [0x06, idx, macroMode, macroMode === 1 ? macroRepeatCount : 0]
               })
               renderKeys()
             },
@@ -544,7 +676,39 @@ function renderKeys() {
         )
       })
     }
+    actionArea.appendChild(grid)
+  } else if (actionCategory === 'Sequence') {
+    const pickers = el('div', { class: 'row', style: 'margin-bottom:10px;' })
+    const keyOpts = AK980_KEYS.filter(k => k.hid >= 0x04 && k.hid <= 0x63)
+    for (let slot = 0; slot < 3; slot++) {
+      const sel = el(
+        'select',
+        {
+          onChange: (e: Event) => { seqInputs[slot] = Number((e.target as HTMLSelectElement).value) },
+        },
+        el('option', { value: 0, selected: seqInputs[slot] === 0 }, '—'),
+        ...keyOpts.map(k => el('option', { value: k.hid, selected: seqInputs[slot] === k.hid }, k.label)),
+      )
+      pickers.appendChild(sel)
+    }
+    actionArea.appendChild(el('p', { class: 'muted' }, 'Taps up to 3 keys one after another (protocol entry 0x07):'))
+    actionArea.appendChild(pickers)
+    actionArea.appendChild(
+      el('button', {
+        type: 'button',
+        class: 'small primary',
+        disabled: Boolean(key.protected),
+        onClick: () => {
+          mutate(d => {
+            const target = activeLayer === 'top' ? d.keymapTop : d.keymapFn
+            target[key.keyIndex] = [0x07, seqInputs[0], seqInputs[1], seqInputs[2]]
+          })
+          renderKeys()
+        },
+      }, 'Assign Sequence'),
+    )
   } else {
+    const actionGrid = el('div', { class: 'action-grid' })
     const q = actionSearch.trim().toLowerCase()
     const list = ACTION_CATALOG.filter(a => (q ? a.label.toLowerCase().includes(q) : a.category === actionCategory))
     for (const opt of list) {
@@ -556,13 +720,18 @@ function renderKeys() {
           onClick: () => {
             mutate(d => {
               const target = activeLayer === 'top' ? d.keymapTop : d.keymapFn
-              target[key.keyIndex] = [...opt.entry] as KeyEntry
+              const entry: KeyEntry = [...opt.entry] as KeyEntry
+              if (opt.category === 'Keys' && entry[0] === 0x02 && modMask > 0) {
+                entry[1] |= modMask
+              }
+              target[key.keyIndex] = entry
             })
             renderKeys()
           },
         }, opt.label),
       )
     }
+    actionArea.appendChild(actionGrid)
   }
 
   const changedKeys = Object.keys(layerMap).map(Number)
@@ -646,7 +815,8 @@ function renderKeys() {
           }),
         ),
         catBar,
-        actionGrid,
+        actionCategory === 'Keys' ? modBar : null,
+        actionArea,
       ),
     ),
   )
@@ -713,7 +883,7 @@ function renderPaint() {
           }, typePaint ? 'Paint by Typing: ON' : 'Paint by Typing: OFF'),
         ),
         el('div', { class: 'row' }, picker, swatches),
-        el('p', { class: 'muted', style: 'margin-top:10px;' }, 'Click or drag across keys on the keyboard above. Painting switches the mode to Per-Key RGB (0x80).'),
+        el('p', { class: 'muted', style: 'margin-top:10px;' }, 'Click or drag across keys above. Painting switches the mode to Per-Key RGB (0x80).'),
       ),
       el(
         'div',
@@ -730,10 +900,7 @@ function renderPaint() {
           el('button', {
             type: 'button',
             class: 'small danger',
-            onClick: () => {
-              mutate(d => { d.perKey = {} })
-              renderPaint()
-            },
+            onClick: () => { mutate(d => { d.perKey = {} }); renderPaint() },
           }, 'Clear All'),
         ),
       ),
@@ -751,6 +918,7 @@ function stopStreams() {
     window.clearInterval(musicTimer)
     musicTimer = null
   }
+  musicAnalyzer.stop()
 }
 
 function renderLive() {
@@ -759,6 +927,7 @@ function renderLive() {
   const modes: { id: LiveMode; label: string }[] = [
     { id: 'off', label: 'Off (Built-in)' },
     { id: 'rainbow', label: 'Rainbow Wave' },
+    { id: 'audio', label: 'Audio Spectrum' },
     { id: 'aurora', label: 'Aurora' },
     { id: 'fire', label: 'Fire' },
     { id: 'ocean', label: 'Ocean' },
@@ -776,6 +945,55 @@ function renderLive() {
       }, m.label),
     )
   }
+
+  const audioRow = el(
+    'div',
+    { class: 'row', style: 'margin-bottom:10px;' },
+    el('span', { class: 'muted' }, 'Audio source:'),
+    ...([
+      ['demo', 'Demo Wave'],
+      ['mic', 'Microphone'],
+      ['system', 'Tab / System Audio'],
+    ] as const).map(([src, label]) =>
+      el('button', {
+        type: 'button',
+        class: `small ${audioSource === src ? 'active' : ''}`,
+        onClick: async () => {
+          audioSource = src
+          if (src === 'demo') {
+            musicAnalyzer.stop()
+          } else {
+            try {
+              await musicAnalyzer.start(src)
+              liveMode = 'audio'
+              showAlert(`Listening to ${label} for Music Rhythm & Audio Spectrum.`)
+            } catch (err) {
+              audioSource = 'demo'
+              showAlert(err instanceof Error ? err.message : String(err))
+            }
+          }
+          renderLive()
+        },
+      }, label),
+    ),
+  )
+
+  const gainInput = el('input', {
+    id: 'gainSlider',
+    type: 'range',
+    min: 0.4,
+    max: 2.2,
+    step: 0.1,
+    value: musicGain,
+    onInput: (e: Event) => {
+      const inp = e.target as HTMLInputElement
+      syncSlider(inp)
+      musicGain = Number(inp.value)
+      gainOut.textContent = `${Math.round(musicGain * 100)}%`
+    },
+  }) as HTMLInputElement
+  const gainOut = el('output', { class: 'mono' }, `${Math.round(musicGain * 100)}%`)
+  syncSlider(gainInput)
 
   const streamBtn = el(
     'button',
@@ -795,14 +1013,15 @@ function renderLive() {
         if (liveMode === 'off') liveMode = 'rainbow'
         streamingLive = true
         liveTimer = window.setInterval(async () => {
-          const frame = computeFrame(draft.lighting, draft.perKey, performance.now() / 1000, liveMode)
+          const sample = liveMode === 'audio' ? musicAnalyzer.sample(performance.now() / 1000, musicGain) : undefined
+          const frame = computeFrame(draft.lighting, draft.perKey, performance.now() / 1000, liveMode, undefined, sample)
           try {
             await client.sendRealtimeFrame(frame)
           } catch {
             stopStreams()
             renderLive()
           }
-        }, 55) // ~18fps, matches stock driver pacing
+        }, 55)
         renderLive()
       },
     },
@@ -825,12 +1044,9 @@ function renderLive() {
           return
         }
         musicTimer = window.setInterval(async () => {
-          const t = performance.now() / 1000
-          const levels = Array.from({ length: 19 }, (_, i) =>
-            Math.max(0, Math.min(6, Math.round(3 + 3 * Math.sin(t * 5.2 + i * 0.55)))),
-          )
+          const { bars } = musicAnalyzer.sample(performance.now() / 1000, musicGain)
           try {
-            await client.sendMusicRhythmFrame(musicScheme, musicBg, musicAmp, levels)
+            await client.sendMusicRhythmFrame(musicScheme, musicBg, Math.round(musicGain * 100), bars)
           } catch {
             stopStreams()
             renderLive()
@@ -839,7 +1055,7 @@ function renderLive() {
         renderLive()
       },
     },
-    musicTimer !== null ? 'Stop Music Rhythm' : 'Start Demo Equalizer (2.4G)',
+    musicTimer !== null ? 'Stop Music Rhythm' : 'Start Music Rhythm (2.4G)',
   )
 
   const schemeSel = el(
@@ -868,13 +1084,59 @@ function renderLive() {
       el(
         'div',
         { class: 'card' },
-        el('h2', {}, 'Music Rhythm Equalizer (2.4 GHz Dongle)'),
+        el('h2', {}, 'Music Rhythm (Real Audio + 2.4G Equalizer)'),
+        audioRow,
+        el('div', { class: 'slider-row' }, el('label', { for: 'gainSlider' }, 'Sensitivity'), gainInput, gainOut),
         el('div', { class: 'row', style: 'margin-bottom:10px;' }, el('label', {}, 'Bars: ', schemeSel), el('label', {}, 'Bg: ', bgSel)),
         musicBtn,
-        el('p', { class: 'muted', style: 'margin-top:10px;' }, 'Sends command 0B 1C 00 with 19 bar levels (0–6) to the 2.4G receiver.'),
       ),
     ),
   )
+}
+
+function textToMacroEvents(text: string): MacroEvent[] {
+  const events: MacroEvent[] = []
+  for (const ch of text) {
+    const upper = ch.toUpperCase()
+    const isLetter = upper >= 'A' && upper <= 'Z'
+    const isShift = (isLetter && ch !== ch.toLowerCase()) || '~!@#$%^&*()_+{}|:"<>?'.includes(ch)
+    let hid = 0
+    if (ch === ' ') hid = 0x2c
+    else if (ch === '\n') hid = 0x28
+    else if (isLetter) hid = 0x04 + (upper.charCodeAt(0) - 65)
+    else if (ch >= '1' && ch <= '9') hid = 0x1e + (ch.charCodeAt(0) - 49)
+    else if (ch === '0') hid = 0x27
+    if (!hid) continue
+    if (isShift) events.push({ kind: 'key', code: 0xe1, down: true, delayMs: 12, label: 'LShift' })
+    events.push(
+      { kind: 'key', code: hid, down: true, delayMs: 16, label: HID_TO_LABEL[hid] ?? ch },
+      { kind: 'key', code: hid, down: false, delayMs: 22, label: HID_TO_LABEL[hid] ?? ch },
+    )
+    if (isShift) events.push({ kind: 'key', code: 0xe1, down: false, delayMs: 15, label: 'LShift' })
+  }
+  return events
+}
+
+function runMacroPreview(m: Macro) {
+  let elapsed = 0
+  for (const ev of m.events) {
+    setTimeout(() => {
+      if (ev.kind === 'key') {
+        const k = AK980_KEYS.find(x => x.hid === ev.code)
+        if (k) {
+          const btn = keyButtons.get(k.keyIndex)
+          if (ev.down) {
+            btn?.classList.add('pressed')
+            activePresses.set(k.keyIndex, performance.now())
+            switchAudio.play(k.keyIndex === 94)
+          } else {
+            btn?.classList.remove('pressed')
+          }
+        }
+      }
+    }, elapsed)
+    elapsed += Math.max(10, ev.delayMs)
+  }
 }
 
 function renderMacros() {
@@ -897,35 +1159,40 @@ function renderMacros() {
           class: `small ${m.id === activeMacroId ? 'active' : 'ghost'}`,
           onClick: () => { activeMacroId = m.id; renderMacros() },
         }, `${m.name} (${m.events.length})`),
-        el('button', {
-          type: 'button',
-          class: 'small danger',
-          onClick: () => {
-            mutate(d => { d.macros = d.macros.filter(x => x.id !== m.id) })
-            if (activeMacroId === m.id) activeMacroId = draft.macros[0]?.id ?? null
-            renderMacros()
-          },
-        }, 'Delete'),
+        el('div', { class: 'row' },
+          el('button', {
+            type: 'button',
+            class: 'small ghost',
+            onClick: () => { runMacroPreview(m); showAlert(`Playing preview of "${m.name}" on the keyboard above.`) },
+          }, 'Play'),
+          el('button', {
+            type: 'button',
+            class: 'small danger',
+            onClick: () => {
+              mutate(d => { d.macros = d.macros.filter(x => x.id !== m.id) })
+              if (activeMacroId === m.id) activeMacroId = draft.macros[0]?.id ?? null
+              renderMacros()
+            },
+          }, 'Del'),
+        ),
       ),
     )
   }
 
   const editor = el('div', { class: 'card' })
   if (!active) {
-    editor.appendChild(el('p', { class: 'muted' }, 'Create a macro to add key presses, mouse clicks, and delays.'))
+    editor.appendChild(el('p', { class: 'muted' }, 'Create a macro to add key presses, text, mouse clicks, and delays.'))
   } else {
+    const typeInput = el('input', { type: 'text', placeholder: 'Type text to generate steps...', style: 'flex:1;' }) as HTMLInputElement
     editor.appendChild(el('h2', {}, active.name))
     editor.appendChild(
       el(
         'div',
-        { class: 'row', style: 'margin-bottom:10px;' },
+        { class: 'row', style: 'margin-bottom:8px;' },
         el('button', {
           type: 'button',
           class: `small ${recordingMacro ? 'danger' : 'primary'}`,
-          onClick: () => {
-            recordingMacro = !recordingMacro
-            renderMacros()
-          },
+          onClick: () => { recordingMacro = !recordingMacro; renderMacros() },
         }, recordingMacro ? 'Stop Recording' : 'Record Keys'),
         el('button', {
           type: 'button',
@@ -933,8 +1200,7 @@ function renderMacros() {
           onClick: () => {
             mutate(d => {
               const target = d.macros.find(x => x.id === active.id)
-              if (!target) return
-              target.events.push(
+              target?.events.push(
                 { kind: 'mouse', code: 0x01, down: true, delayMs: 25, label: 'Left Click' },
                 { kind: 'mouse', code: 0x01, down: false, delayMs: 25, label: 'Left Click' },
               )
@@ -952,28 +1218,106 @@ function renderMacros() {
             })
             renderMacros()
           },
-        }, 'Clear Steps'),
+        }, 'Clear'),
+      ),
+    )
+    editor.appendChild(
+      el(
+        'div',
+        { class: 'row', style: 'margin-bottom:10px;' },
+        typeInput,
+        el('button', {
+          type: 'button',
+          class: 'small',
+          onClick: () => {
+            const gen = textToMacroEvents(typeInput.value)
+            if (!gen.length) return
+            mutate(d => {
+              const target = d.macros.find(x => x.id === active.id)
+              target?.events.push(...gen)
+            })
+            renderMacros()
+          },
+        }, 'Add Text'),
       ),
     )
     const steps = el('div', { class: 'macro-list' })
     active.events.forEach((ev, idx) => {
+      const delayInput = el('input', {
+        type: 'number',
+        min: 10,
+        max: 65535,
+        value: ev.delayMs,
+        class: 'delay-input',
+        title: 'Delay after this event (ms)',
+        onChange: (e: Event) => {
+          const val = Math.max(10, Math.min(65535, Number((e.target as HTMLInputElement).value) || 10))
+          mutate(d => {
+            const t = d.macros.find(x => x.id === active.id)
+            if (t?.events[idx]) t.events[idx].delayMs = val
+          })
+        },
+      })
       steps.appendChild(
         el(
           'div',
           { class: 'macro-item mono' },
           el('span', {}, `${ev.down ? '↓' : '↑'} ${ev.label ?? HID_TO_LABEL[ev.code] ?? `0x${ev.code.toString(16)}`}`),
-          el('span', { class: 'muted' }, `${ev.delayMs} ms`),
-          el('button', {
-            type: 'button',
-            class: 'small ghost',
-            onClick: () => {
-              mutate(d => {
-                const target = d.macros.find(x => x.id === active.id)
-                target?.events.splice(idx, 1)
-              })
-              renderMacros()
-            },
-          }, '×'),
+          el(
+            'div',
+            { class: 'row' },
+            delayInput,
+            el('span', { class: 'muted' }, 'ms'),
+            el('button', {
+              type: 'button',
+              class: 'small ghost',
+              disabled: idx === 0,
+              title: 'Move up',
+              onClick: () => {
+                mutate(d => {
+                  const arr = d.macros.find(x => x.id === active.id)?.events
+                  if (arr && idx > 0) [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]]
+                })
+                renderMacros()
+              },
+            }, '↑'),
+            el('button', {
+              type: 'button',
+              class: 'small ghost',
+              disabled: idx === active.events.length - 1,
+              title: 'Move down',
+              onClick: () => {
+                mutate(d => {
+                  const arr = d.macros.find(x => x.id === active.id)?.events
+                  if (arr && idx < arr.length - 1) [arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]]
+                })
+                renderMacros()
+              },
+            }, '↓'),
+            el('button', {
+              type: 'button',
+              class: 'small ghost',
+              title: 'Duplicate step',
+              onClick: () => {
+                mutate(d => {
+                  const arr = d.macros.find(x => x.id === active.id)?.events
+                  if (arr) arr.splice(idx + 1, 0, { ...ev })
+                })
+                renderMacros()
+              },
+            }, '+'),
+            el('button', {
+              type: 'button',
+              class: 'small ghost',
+              title: 'Delete step',
+              onClick: () => {
+                mutate(d => {
+                  d.macros.find(x => x.id === active.id)?.events.splice(idx, 1)
+                })
+                renderMacros()
+              },
+            }, '×'),
+          ),
         ),
       )
     })
@@ -1018,32 +1362,80 @@ function renderScreen() {
 
   const fileInput = el('input', {
     type: 'file',
-    accept: 'image/*',
+    accept: 'image/*,.gif,.webp',
     onChange: async (e: Event) => {
       const file = (e.target as HTMLInputElement).files?.[0]
       if (!file) return
-      const url = URL.createObjectURL(file)
-      const img = new Image()
-      img.onload = () => {
-        const ctx = screenCanvas.getContext('2d')!
-        ctx.fillStyle = '#000'
-        ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT)
-        const scale = Math.max(SCREEN_WIDTH / img.width, SCREEN_HEIGHT / img.height)
-        const w = img.width * scale
-        const h = img.height * scale
-        ctx.drawImage(img, (SCREEN_WIDTH - w) / 2, (SCREEN_HEIGHT - h) / 2, w, h)
-        tftLiveCanvas.getContext('2d')!.drawImage(screenCanvas, 0, 0)
+      try {
+        const set = await decodeImageFileToFrames(file)
+        screenFrames = set.rgb565
+        screenPreviews = set.previews
+        screenDelayMs = set.delayMs
         screenHasCustomImage = true
-        screenFrames = [rgbaToRgb565LE(ctx.getImageData(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).data)]
+        if (set.previews[0]) {
+          const img = new Image()
+          img.onload = () => {
+            screenCanvas.getContext('2d')!.drawImage(img, 0, 0)
+            tftLiveCanvas.getContext('2d')!.drawImage(img, 0, 0)
+          }
+          img.src = set.previews[0]
+        }
         syncTftClockOverlay()
-        URL.revokeObjectURL(url)
-        showAlert(`Loaded ${file.name} scaled to 240×135 RGB565. Ready to upload over USB-C.`)
+        showAlert(`Decoded ${set.rgb565.length} frame(s) from ${set.sourceName} (240×135 RGB565).`)
+        renderScreen()
+      } catch (err) {
+        showAlert(err instanceof Error ? err.message : String(err))
       }
-      img.src = url
     },
   }) as HTMLInputElement
 
+  const titleInput = el('input', {
+    type: 'text',
+    placeholder: 'Card title (e.g. AK980 V2)',
+    value: screenTitle,
+    onInput: (e: Event) => {
+      screenTitle = (e.target as HTMLInputElement).value
+      screenHasCustomImage = false
+      drawTemplateToScreen()
+      syncTftClockOverlay()
+    },
+  })
+  const subInput = el('input', {
+    type: 'text',
+    placeholder: 'Subtitle (optional)',
+    value: screenSub,
+    onInput: (e: Event) => {
+      screenSub = (e.target as HTMLInputElement).value
+      screenHasCustomImage = false
+      drawTemplateToScreen()
+      syncTftClockOverlay()
+    },
+  })
+
+  const delayInput = el('input', {
+    id: 'delaySlider',
+    type: 'range',
+    min: 40,
+    max: 500,
+    step: 10,
+    value: screenDelayMs,
+    onInput: (e: Event) => {
+      const inp = e.target as HTMLInputElement
+      syncSlider(inp)
+      screenDelayMs = Number(inp.value)
+      delayOut.textContent = `${screenDelayMs} ms`
+    },
+  }) as HTMLInputElement
+  const delayOut = el('output', { class: 'mono' }, `${screenDelayMs} ms`)
+  syncSlider(delayInput)
+
+  const filmstrip = el('div', { class: 'filmstrip' })
+  for (const src of screenPreviews) {
+    filmstrip.appendChild(el('img', { src, alt: 'Decoded screen frame' }))
+  }
+
   const progFill = el('div', { class: 'progress-fill', style: `width:${screenUploadPct}%;` })
+  const statusEl = el('div', { class: 'muted mono', style: 'margin:6px 0;' }, screenUploadStatus || `Estimated upload time: ~${estimateUploadSeconds(screenFrames.length || 1, client.info?.transport === 'wiredV2')}s (${screenFrames.length || 1} frame(s))`)
 
   host.appendChild(
     el(
@@ -1052,20 +1444,30 @@ function renderScreen() {
       el(
         'div',
         { class: 'card' },
-        el('h2', {}, '1.14" TFT Screen Preview (240×135)'),
+        el('h2', {}, '1.14" TFT Screen Studio (240×135)'),
         screenCanvas,
+        screenPreviews.length > 1 ? filmstrip : null,
         el(
           'div',
-          { class: 'row', style: 'margin-top:12px;' },
-          el('button', {
-            type: 'button',
-            class: 'small',
-            onClick: () => {
-              screenHasCustomImage = false
-              drawDefaultTftCanvas('AK980 V2 READY')
-              syncTftClockOverlay()
-            },
-          }, 'Render Clock Card'),
+          { class: 'row', style: 'margin-top:10px;' },
+          ...(['clock', 'cyber', 'minimal', 'banner'] as const).map(tpl =>
+            el('button', {
+              type: 'button',
+              class: `small ${screenTemplate === tpl ? 'active' : ''}`,
+              onClick: () => {
+                screenTemplate = tpl
+                screenHasCustomImage = false
+                drawTemplateToScreen()
+                syncTftClockOverlay()
+                renderScreen()
+              },
+            }, tpl[0].toUpperCase() + tpl.slice(1)),
+          ),
+        ),
+        el('div', { class: 'row', style: 'margin-top:8px;' }, titleInput, subInput),
+        el(
+          'div',
+          { class: 'row', style: 'margin-top:10px;' },
           el('button', {
             type: 'button',
             class: 'small primary',
@@ -1087,29 +1489,57 @@ function renderScreen() {
       el(
         'div',
         { class: 'card' },
-        el('h2', {}, 'Upload Image (USB-C Only)'),
+        el('h2', {}, 'Upload Image / Animated GIF (USB-C)'),
         el('div', { style: 'margin-bottom:10px;' }, fileInput),
+        el('div', { class: 'slider-row' }, el('label', { for: 'delaySlider' }, 'Frame Delay'), delayInput, delayOut),
+        statusEl,
         el('div', { class: 'progress-track', style: 'margin:10px 0;' }, progFill),
-        el('button', {
-          type: 'button',
-          class: 'primary',
-          onClick: async () => {
-            if (!client.connected || !client.isWriteUnlocked) {
-              showAlert('Connect over USB-C and unlock writes before uploading to the TFT screen.')
-              return
-            }
-            try {
-              await client.uploadScreen(screenFrames, screenDelayMs, pct => {
-                screenUploadPct = pct
-                progFill.style.width = `${pct}%`
-              })
-              showAlert('TFT screen upload completed!')
-            } catch (err) {
-              showAlert(String(err))
-            }
-          },
-        }, 'Upload to TFT Screen'),
-        el('p', { class: 'muted', style: 'margin-top:10px;' }, 'Uses RGB565 little-endian 4096-byte chunks (~140 ms pacing on 0C45:8009 MI_02 / 0C45:8039 MI_03).'),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            type: 'button',
+            class: 'primary',
+            disabled: Boolean(screenAbort),
+            onClick: async () => {
+              if (!client.connected || !client.isWriteUnlocked) {
+                showAlert('Connect over USB-C and unlock writes before uploading to the TFT screen.')
+                return
+              }
+              screenAbort = new AbortController()
+              renderScreen()
+              try {
+                await client.uploadScreen(
+                  screenFrames,
+                  screenDelayMs,
+                  (pct, chunk, total) => {
+                    screenUploadPct = pct
+                    screenUploadStatus = `Uploading chunk ${chunk} / ${total} (${pct}%)`
+                    progFill.style.width = `${pct}%`
+                    statusEl.textContent = screenUploadStatus
+                  },
+                  screenAbort.signal,
+                )
+                screenUploadStatus = 'Upload complete!'
+                showAlert('TFT screen upload completed!')
+              } catch (err) {
+                screenUploadStatus = err instanceof Error ? err.message : String(err)
+                showAlert(screenUploadStatus)
+              } finally {
+                screenAbort = null
+                renderScreen()
+              }
+            },
+          }, 'Upload to TFT Screen'),
+          screenAbort
+            ? el('button', {
+                type: 'button',
+                class: 'danger',
+                onClick: () => screenAbort?.abort(),
+              }, 'Cancel Upload')
+            : null,
+        ),
+        el('p', { class: 'muted', style: 'margin-top:10px;' }, 'Supports static PNG/JPG and multi-frame GIF/WebP (up to 140 frames, RGB565 LE, paced at ~140 ms per 4 KB chunk).'),
       ),
     ),
   )
@@ -1121,32 +1551,87 @@ function renderPerformance() {
 
   const sleepSel = el(
     'select',
-    {
-      onChange: (e: Event) => mutate(d => { d.system.sleep = Number((e.target as HTMLSelectElement).value) }),
-    },
-    ...([
-      [0, 'Never'],
-      [1, '1 minute'],
-      [2, '5 minutes'],
-      [3, '30 minutes'],
-    ] as const).map(([val, label]) => el('option', { value: val, selected: draft.system.sleep === val }, label)),
+    { onChange: (e: Event) => mutate(d => { d.system.sleep = Number((e.target as HTMLSelectElement).value) }) },
+    ...([[0, 'Never'], [1, '1 minute'], [2, '5 minutes'], [3, '30 minutes']] as const).map(([val, label]) =>
+      el('option', { value: val, selected: draft.system.sleep === val }, label),
+    ),
   )
 
   const levelSel = el(
     'select',
-    {
-      onChange: (e: Event) => mutate(d => { d.system.level = Number((e.target as HTMLSelectElement).value) }),
-    },
+    { onChange: (e: Event) => mutate(d => { d.system.level = Number((e.target as HTMLSelectElement).value) }) },
     ...[1, 2, 3, 4, 5].map(v => el('option', { value: v, selected: draft.system.level === v }, `Level ${v}`)),
   )
+
+  const newProfInput = el('input', { type: 'text', placeholder: 'New profile name...' }) as HTMLInputElement
+  const importInput = el('input', {
+    type: 'file',
+    accept: 'application/json',
+    hidden: true,
+    onChange: async (e: Event) => {
+      const f = (e.target as HTMLInputElement).files?.[0]
+      if (!f) return
+      try {
+        const parsed = JSON.parse(await f.text()) as ProfileState
+        if (!parsed.lighting || !parsed.system) throw new Error('Invalid profile JSON')
+        const name = parsed.name || f.name.replace(/\.json$/i, '')
+        profiles[name] = parsed
+        activeProfileName = name
+        draft = structuredClone(parsed)
+        saveProfiles(profiles)
+        renderProfileSelect()
+        syncTheme()
+        updateDiffBadge()
+        showAlert(`Imported profile "${name}".`)
+        renderPerformance()
+      } catch (err) {
+        showAlert(err instanceof Error ? err.message : String(err))
+      }
+    },
+  }) as HTMLInputElement
+
+  const backups = loadBackups()
+  const backupList = el('div', { class: 'macro-list', style: 'margin-top:8px;' })
+  if (!backups.length) {
+    backupList.appendChild(el('p', { class: 'muted' }, 'No backups saved yet. One is saved automatically before each Apply.'))
+  }
+  for (const b of backups.slice(0, 6)) {
+    backupList.appendChild(
+      el(
+        'div',
+        { class: 'macro-item' },
+        el('div', {}, el('strong', {}, b.note), el('div', { class: 'muted mono' }, new Date(b.at).toLocaleString())),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            type: 'button',
+            class: 'small',
+            onClick: () => {
+              draft = structuredClone(b.profile)
+              profiles[activeProfileName] = structuredClone(draft)
+              saveProfiles(profiles)
+              syncTheme()
+              updateDiffBadge()
+              updateKeyCaps()
+              showAlert(`Restored backup from ${new Date(b.at).toLocaleTimeString()}.`)
+            },
+          }, 'Restore'),
+          el('button', {
+            type: 'button',
+            class: 'small danger',
+            onClick: () => { deleteBackup(b.id); renderPerformance() },
+          }, '×'),
+        ),
+      ),
+    )
+  }
 
   const logBox = el('div', { class: 'log-box' })
   if (!logs.length) logBox.appendChild(el('span', { class: 'muted' }, 'No HID events yet. Connect your AK980 V2 to see diagnostics.'))
   for (const entry of logs.slice(0, 30)) {
     logBox.appendChild(el('div', { class: `log-${entry.level}` }, `[${entry.ts}] ${entry.message}`))
   }
-
-  const backups = loadBackups()
 
   host.appendChild(
     el(
@@ -1155,7 +1640,7 @@ function renderPerformance() {
       el(
         'div',
         { class: 'card' },
-        el('h2', {}, 'System & Performance'),
+        el('h2', {}, 'System & Key Tester'),
         el('div', { class: 'row', style: 'margin-bottom:10px;' }, el('label', {}, 'Wireless Sleep: ', sleepSel)),
         el('div', { class: 'row', style: 'margin-bottom:10px;' }, el('label', {}, 'Key Response: ', levelSel)),
         el(
@@ -1172,32 +1657,74 @@ function renderPerformance() {
             onClick: () => { mutate(d => { d.system.fnToggle = true }); renderPerformance() },
           }, 'FN Toggle'),
         ),
-        el('h3', {}, `Key Tester (${testedKeys.size} / ${AK980_KEYS.length} keys tested)`),
-        el('p', { class: 'muted' }, 'Press any physical key on your keyboard while on this tab to highlight it green above.'),
-        el('button', {
-          type: 'button',
-          class: 'small ghost',
-          onClick: () => { testedKeys.clear(); updateKeyCaps(); renderPerformance() },
-        }, 'Reset Key Tester'),
-      ),
-      el(
-        'div',
-        { class: 'card' },
-        el(
-          'div',
-          { class: 'row-between', style: 'margin-bottom:8px;' },
-          el('h2', { style: 'margin:0;' }, 'Backups & Diagnostics'),
+        el('h3', {}, `Key Tester (${testedKeys.size} / ${AK980_KEYS.length} tested)`),
+        el('div', { class: 'row', style: 'margin-bottom:14px;' },
+          el('button', {
+            type: 'button',
+            class: 'small ghost',
+            onClick: () => { testedKeys.clear(); updateKeyCaps(); renderPerformance() },
+          }, 'Reset Tester'),
+          el('button', {
+            type: 'button',
+            class: 'small',
+            onClick: async () => {
+              const res = await client.readLighting()
+              if (!res) showAlert('Read-back is supported on FW 769/770 (0C45:8039) over USB-C.')
+              else showAlert(`Read lighting back: Effect ${res[0]}, Brightness ${res[9]}/5, Speed ${res[10]}/5`)
+            },
+          }, 'Read Hardware (FW 769)'),
+        ),
+        el('h3', {}, 'Manage Profiles'),
+        el('div', { class: 'row', style: 'margin-bottom:8px;' }, newProfInput,
+          el('button', {
+            type: 'button',
+            class: 'small primary',
+            onClick: () => {
+              const name = newProfInput.value.trim()
+              if (!name) return
+              profiles[name] = { ...structuredClone(draft), name }
+              activeProfileName = name
+              draft = structuredClone(profiles[name])
+              saveProfiles(profiles)
+              renderProfileSelect()
+              renderPerformance()
+            },
+          }, 'Duplicate'),
+          el('button', {
+            type: 'button',
+            class: 'small danger',
+            disabled: Object.keys(profiles).length <= 1,
+            onClick: () => {
+              delete profiles[activeProfileName]
+              activeProfileName = Object.keys(profiles)[0]
+              draft = structuredClone(profiles[activeProfileName])
+              saveProfiles(profiles)
+              renderProfileSelect()
+              syncTheme()
+              renderPerformance()
+            },
+          }, 'Delete Current'),
+        ),
+        el('div', { class: 'row' },
+          importInput,
+          el('button', { type: 'button', class: 'small', onClick: () => importInput.click() }, 'Import JSON'),
           el('button', {
             type: 'button',
             class: 'small',
             onClick: () => {
               const blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' })
-              const a = el('a', { href: URL.createObjectURL(blob), download: `ak980v2-${activeProfileName.toLowerCase()}.json` })
+              const a = el('a', { href: URL.createObjectURL(blob), download: `ak980v2-${activeProfileName.toLowerCase().replace(/\s+/g, '-')}.json` })
               a.click()
             },
           }, 'Export JSON'),
         ),
-        el('p', { class: 'muted' }, `Local snapshots saved: ${backups.length}`),
+      ),
+      el(
+        'div',
+        { class: 'card' },
+        el('h2', {}, `Backups (${backups.length}) & HID Diagnostics`),
+        backupList,
+        el('h3', { style: 'margin-top:14px;' }, 'Protocol Log'),
         logBox,
       ),
     ),
@@ -1252,34 +1779,19 @@ lockBtn.addEventListener('click', () => {
   updateConnectionUI()
 })
 
-applyBtn.addEventListener('click', async () => {
-  if (!client.connected) {
-    showAlert('Preview mode: Connect your AJAZZ AK980 V2 first (desktop Chrome, Edge, or Brave).')
-    return
-  }
-  if (!client.isWriteUnlocked) {
-    showAlert('Writes are locked for safety. Click "Unlock Writes" in the header first.')
-    return
-  }
-  try {
-    addBackup(draft, `Before apply (${client.info?.label ?? 'unknown'})`)
-    applyBtn.disabled = true
-    await client.applyProfile(draft, step => { applyLabel.textContent = step })
-    baselineJson = JSON.stringify(draft)
-    updateDiffBadge()
-    showAlert('Applied settings to your AJAZZ AK980 V2!')
-  } catch (err) {
-    showAlert(err instanceof Error ? err.message : String(err))
-  } finally {
-    applyBtn.disabled = false
-    updateDiffBadge()
-  }
+reviewBtn.addEventListener('click', openReviewModal)
+reviewCloseBtn.addEventListener('click', () => reviewDialog.close())
+reviewCancelBtn.addEventListener('click', () => reviewDialog.close())
+reviewConfirmBtn.addEventListener('click', async () => {
+  reviewDialog.close()
+  await performApply()
 })
+applyBtn.addEventListener('click', performApply)
 
 profileSelect.addEventListener('change', () => {
   activeProfileName = profileSelect.value
   draft = structuredClone(profiles[activeProfileName] ?? defaultProfile(activeProfileName))
-  baselineJson = JSON.stringify(draft)
+  baselineProfile = structuredClone(draft)
   undoStack.length = 0
   redoStack.length = 0
   updateHistoryButtons()
@@ -1291,6 +1803,18 @@ profileSelect.addEventListener('change', () => {
 
 themeSelect.addEventListener('change', () => {
   mutate(d => { d.theme = themeSelect.value as ProfileState['theme'] })
+})
+
+switchSoundSelect.addEventListener('change', () => {
+  switchAudio.profile = switchSoundSelect.value as SwitchProfile
+  if (switchAudio.profile !== 'off') switchAudio.play(false)
+})
+
+legendToggleBtn.addEventListener('click', () => {
+  showRemappedLegends = !showRemappedLegends
+  legendToggleBtn.textContent = showRemappedLegends ? 'Legends: Remapped' : 'Legends: Default'
+  legendToggleBtn.setAttribute('aria-pressed', String(showRemappedLegends))
+  updateKeyCaps()
 })
 
 undoBtn.addEventListener('click', () => {
@@ -1327,7 +1851,6 @@ pauseBtn.addEventListener('click', () => {
 })
 
 alertDismiss.addEventListener('click', hideAlert)
-
 window.addEventListener('pointerup', () => { isPainting = false })
 
 window.addEventListener('keydown', e => {
@@ -1338,6 +1861,7 @@ window.addEventListener('keydown', e => {
   }
   const key = KEY_BY_CODE.get(e.code)
   if (!key) return
+  if (!e.repeat) switchAudio.play(key.keyIndex === 94)
   activePresses.set(key.keyIndex, performance.now())
   keyButtons.get(key.keyIndex)?.classList.add('pressed')
 
@@ -1367,12 +1891,18 @@ window.addEventListener('keyup', e => {
   if (key) keyButtons.get(key.keyIndex)?.classList.remove('pressed')
 })
 
+// Register PWA service worker for offline profile editing
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('./sw.js').catch(() => {})
+}
+
 // --- 60fps Lighting Loop ---
 
 let lastClockSec = -1
 function tick(nowMs: number) {
   if (!paused) {
-    const frame = computeFrame(draft.lighting, draft.perKey, nowMs / 1000, liveMode, activePresses)
+    const sample = liveMode === 'audio' ? musicAnalyzer.sample(nowMs / 1000, musicGain) : undefined
+    const frame = computeFrame(draft.lighting, draft.perKey, nowMs / 1000, liveMode, activePresses, sample)
     for (const key of AK980_KEYS) {
       const btn = keyButtons.get(key.keyIndex)
       if (!btn) continue
@@ -1393,7 +1923,7 @@ function tick(nowMs: number) {
 renderProfileSelect()
 syncTheme()
 buildKeyboard()
-drawDefaultTftCanvas('AK980 V2')
+drawTemplateToScreen()
 updateConnectionUI()
 updateHistoryButtons()
 switchTab('lighting')

@@ -889,6 +889,103 @@ input[type='range']::-moz-range-thumb {
 .log-warn { color: var(--warn); }
 .log-err { color: var(--danger); }
 
+.modal {
+  width: min(640px, 94vw);
+  max-height: 82vh;
+  padding: 0;
+  border-radius: 14px;
+  border: 1px solid var(--edge);
+  background: var(--panel);
+  color: var(--txt);
+  box-shadow: 0 28px 64px -16px #000000cc;
+}
+
+.modal::backdrop {
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(3px);
+}
+
+.modal-head,
+.modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--line);
+}
+
+.modal-foot {
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+  justify-content: flex-end;
+}
+
+.modal-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.modal-body {
+  padding: 16px 18px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.diff-table th,
+.diff-table td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.diff-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.filmstrip {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 6px 0;
+}
+
+.filmstrip img {
+  width: 72px;
+  height: 41px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+  background: #000;
+}
+
+.delay-input {
+  width: 68px;
+  padding: 3px 6px !important;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.mod-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
 .footer {
   display: flex;
   justify-content: space-between;

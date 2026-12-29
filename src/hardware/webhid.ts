@@ -576,10 +576,26 @@ export class AK980Client {
     await this.device.sendReport(0x00, toArrayBuffer(pkt))
   }
 
+  async readLighting(): Promise<Uint8Array | null> {
+    if (!this.connected || this.transport !== 'wiredV2') return null
+    const data = await this.v2Exchange(0x13, new Uint8Array(16))
+    this.log('info', `Read lighting back (effect=${data[0]}, brightness=${data[9]}/5, speed=${data[10]}/5)`)
+    return data
+  }
+
+  async readKeymap(layer: 'top' | 'fn'): Promise<Uint8Array | null> {
+    if (!this.connected || this.transport !== 'wiredV2') return null
+    const cmd = layer === 'top' ? 0x12 : 0x16
+    const data = await this.v2Exchange(cmd, new Uint8Array(512))
+    this.log('info', `Read ${layer === 'top' ? 'Base' : 'FN'} keymap (${data.length} bytes)`)
+    return data
+  }
+
   async uploadScreen(
     framesRgb565: readonly Uint8Array[],
     delayMs: number,
-    onProgress: (pct: number) => void,
+    onProgress: (pct: number, chunk: number, totalChunks: number) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!this.connected || !this.transport) throw new Error('Keyboard not connected')
     if (!TRANSPORTS[this.transport].supportsScreen) {
@@ -600,13 +616,21 @@ export class AK980Client {
       await this.setFeature(pad64([0x04, 0x72, 0x02, 0, 0, 0, 0, 0, chunks & 0xff, (chunks >> 8) & 0xff]), 0x72)
       await sleep(80)
       for (let i = 0; i < chunks; i++) {
+        if (signal?.aborted) {
+          this.log('warn', `TFT screen upload cancelled at chunk ${i}/${chunks}`)
+          throw new Error('Upload cancelled')
+        }
         const chunk = stream.subarray(i * 4096, i * 4096 + 4096)
         await this.screenDevice.sendReport(0x00, toArrayBuffer(chunk))
-        onProgress(Math.round(((i + 1) / chunks) * 100))
+        onProgress(Math.round(((i + 1) / chunks) * 100), i + 1, chunks)
         await sleep(140) // Critical: sending faster stalls keyboard at ~93%
       }
     } else {
       for (let i = 0; i < chunks; i++) {
+        if (signal?.aborted) {
+          this.log('warn', `TFT screen upload cancelled at chunk ${i}/${chunks}`)
+          throw new Error('Upload cancelled')
+        }
         const out = new Uint8Array(4104)
         out[0] = 0xaa
         out[1] = 0x50
@@ -619,7 +643,7 @@ export class AK980Client {
         out.set(stream.subarray(i * 4096, i * 4096 + 4096), 8)
         assertNotBootloader(out)
         await this.screenDevice.sendReport(0x00, toArrayBuffer(out))
-        onProgress(Math.round(((i + 1) / chunks) * 100))
+        onProgress(Math.round(((i + 1) / chunks) * 100), i + 1, chunks)
         await sleep(160)
       }
     }

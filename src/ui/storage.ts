@@ -101,11 +101,21 @@ export function addBackup(profile: ProfileState, note: string): BackupRecord {
     profile: structuredClone(profile),
   }
   list.unshift(rec)
-  const trimmed = list.slice(0, 12)
+  const trimmed = list.slice(0, 20)
   try {
     localStorage.setItem(BACKUP_KEY, JSON.stringify(trimmed))
   } catch {
     // ignore
   }
   return rec
+}
+
+export function deleteBackup(id: string): BackupRecord[] {
+  const next = loadBackups().filter(b => b.id !== id)
+  try {
+    localStorage.setItem(BACKUP_KEY, JSON.stringify(next))
+  } catch {
+    // ignore
+  }
+  return next
 }
